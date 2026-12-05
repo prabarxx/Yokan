@@ -15,7 +15,9 @@ data class AnimeAV1Source(
 ) {
     val isUpn: Boolean get() = server.equals("UPNShare", ignoreCase = true) ||
         embedUrl.contains("uns.bio", ignoreCase = true) ||
-        embedUrl.contains("turboembed.", ignoreCase = true)
+        embedUrl.contains("upnshare.", ignoreCase = true) ||
+        embedUrl.contains("turboembed.", ignoreCase = true) ||
+        embedUrl.contains("turbovio.", ignoreCase = true)
 
     val isMp4Upload: Boolean get() = server.equals("MP4Upload", ignoreCase = true) || embedUrl.contains("mp4upload.com", ignoreCase = true)
 

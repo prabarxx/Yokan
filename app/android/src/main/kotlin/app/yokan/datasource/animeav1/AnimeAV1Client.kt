@@ -8,12 +8,14 @@ import app.yokan.anilist.model.AniListTitle
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.request.header
+import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.isSuccess
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -32,6 +34,7 @@ import me.him188.ani.utils.logging.logger
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -407,11 +410,13 @@ class AnimeAV1Client(
                         header("User-Agent", DEFAULT_USER_AGENT)
                         header("Referer", "$BASE_URL/")
                     }
+                    if (!response.status.isSuccess()) {
+                        throw IllegalStateException("MP4Upload devolvió código: ${response.status}")
+                    }
                     val html = response.bodyAsText()
                     val unpacked = unpackJsEvalIfPresent(html)
                     val combined = if (unpacked.isNotEmpty()) "$html\n$unpacked" else html
-                    val mp4Match = Regex("""src:\s*["'](https?://[^"']+\.mp4[^"']*)["']""").find(combined)?.groupValues?.get(1)
-                        ?: Regex("""player\.src\(\s*\{[^\}]*src:\s*["'](https?://[^"']+\.mp4[^"']*)["']""").find(combined)?.groupValues?.get(1)
+                    val mp4Match = extractMp4UploadUrl(combined)
                         ?: throw IllegalStateException("No se encontró URL de video en MP4Upload")
 
                     WebStreamSource(
@@ -464,51 +469,169 @@ class AnimeAV1Client(
             Log.w(LOG_TAG, "Fallo extrayendo ${source.canonicalServerName} (${source.embedUrl}): ${err.message}")
         }
 
+    private fun extractMp4UploadUrl(html: String): String? {
+        val raw = Regex(
+            """<video[^>]+src\s*=\s*["'](https?://[^"']+\.mp4(?:[?#][^"']*)?)["']""",
+            RegexOption.IGNORE_CASE,
+        ).find(html)?.groupValues?.get(1)
+            ?: Regex(
+                """<source[^>]+src\s*=\s*["'](https?://[^"']+\.mp4(?:[?#][^"']*)?)["']""",
+                RegexOption.IGNORE_CASE,
+            ).find(html)?.groupValues?.get(1)
+            ?: Regex(
+                """player\.src\(\s*\{[^\}]*src:\s*["'](https?://[^"']+\.mp4(?:[?#][^"']*)?)["']""",
+                RegexOption.IGNORE_CASE,
+            ).find(html)?.groupValues?.get(1)
+            ?: Regex(
+                """src:\s*["'](https?://[^"']+\.mp4(?:[?#][^"']*)?)["']""",
+                RegexOption.IGNORE_CASE,
+            ).find(html)?.groupValues?.get(1)
+        return raw?.replace("\\/", "/")
+    }
+
+    private fun extractOrigin(url: String): String? = runCatching {
+        val uri = URI(url)
+        val scheme = uri.scheme?.takeIf { it.isNotBlank() } ?: return@runCatching null
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
+        if (uri.port > 0) "$scheme://$host:${uri.port}" else "$scheme://$host"
+    }.getOrNull()
+
     private suspend fun extractUpnStream(
         source: AnimeAV1Source,
         resolvedServerName: String,
     ): WebStreamSource {
-        if (source.embedUrl.contains("turboembed.", ignoreCase = true)) {
+        if (source.embedUrl.contains("turboembed.", ignoreCase = true) ||
+            source.embedUrl.contains("turbovio.", ignoreCase = true)
+        ) {
             return extractTurboEmbedStream(source.embedUrl, source, resolvedServerName)
         }
 
         val hash = Regex("""#([a-zA-Z0-9_-]+)""").find(source.embedUrl)?.groupValues?.get(1)
             ?: throw IllegalArgumentException("No se encontró el hash en la URL de UPN: ${source.embedUrl}")
 
+        val upnOrigin = extractOrigin(source.embedUrl) ?: UNS_BIO_BASE
+        val originsToTry = listOf(upnOrigin, UNS_BIO_BASE).distinct()
+
         // 1. Nuevo flujo UPNShare -> TurboEmbed (/api/public/resolve?file1=<hash>)
-        val resolveResp = runCatching {
-            httpClient.get("$UNS_BIO_BASE/api/public/resolve?file1=$hash") {
-                header("Referer", "$UNS_BIO_BASE/")
-                header("Origin", UNS_BIO_BASE)
+        var resolveFailureReason: String? = null
+        for (origin in originsToTry) {
+            val (targetUrl, failureReason) = resolveUpnToTurboUrl(origin, hash)
+            if (!targetUrl.isNullOrBlank()) {
+                return extractTurboEmbedStream(targetUrl, source, resolvedServerName)
+            }
+            if (resolveFailureReason == null && !failureReason.isNullOrBlank()) {
+                resolveFailureReason = failureReason
+            }
+        }
+
+        // 2. Respaldo legado /api/v1/video por si uns.bio reactiva la API anterior,
+        // sin ocultar el error real de /api/public/resolve con un 404 del endpoint retirado.
+        val legacyResult = runSuspendCatching {
+            val apiUrl = "$upnOrigin/api/v1/video?id=$hash&w=1920&h=1080&r="
+            val response = httpClient.get(apiUrl) {
+                header("Referer", "$upnOrigin/")
+                header("Origin", upnOrigin)
                 header("User-Agent", DEFAULT_USER_AGENT)
-                header("Accept", "application/json, text/plain, */*")
+                header("Accept", "*/*")
             }
-        }.getOrNull()
+            if (!response.status.isSuccess()) {
+                throw IllegalStateException("UPNShare API devolvió código: ${response.status}")
+            }
+            parseLegacyUpnResponse(response.bodyAsText(), upnOrigin, source, resolvedServerName)
+        }
 
-        if (resolveResp != null && resolveResp.status.isSuccess()) {
-            val resolvedUrl = runCatching {
-                Json.parseToJsonElement(resolveResp.bodyAsText())
-                    .jsonObject["url"]?.jsonPrimitive?.contentOrNull
-            }.getOrNull()
-            if (!resolvedUrl.isNullOrBlank() && resolvedUrl.startsWith("http", ignoreCase = true)) {
-                return extractTurboEmbedStream(resolvedUrl, source, resolvedServerName)
+        legacyResult.getOrNull()?.let { return it }
+
+        throw IllegalStateException(
+            resolveFailureReason
+                ?: legacyResult.exceptionOrNull()?.message
+                ?: "UPNShare no pudo resolver el video '$hash'",
+        )
+    }
+
+    private suspend fun resolveUpnToTurboUrl(
+        origin: String,
+        hash: String,
+    ): Pair<String?, String?> {
+        var lastError: String? = null
+        val encodedHash = URLEncoder.encode(hash, StandardCharsets.UTF_8.name())
+        val resolveEndpoint = "$origin/api/public/resolve?file1=$encodedHash"
+
+        for (attempt in 0 until 2) {
+            if (attempt > 0) {
+                delay(250L)
+            }
+            val respResult = runSuspendCatching {
+                httpClient.get(resolveEndpoint) {
+                    header("Referer", "$origin/")
+                    header("Origin", origin)
+                    header("User-Agent", DEFAULT_USER_AGENT)
+                    header("Accept", "application/json, text/plain, */*")
+                }
+            }
+            val resp = respResult.getOrNull()
+            if (resp == null) {
+                val err = respResult.exceptionOrNull()
+                lastError = "Error conectando con UPNShare resolve: ${err?.message ?: err?.javaClass?.simpleName}"
+                continue
+            }
+
+            val body = runSuspendCatching { resp.bodyAsText() }.getOrNull().orEmpty()
+            val jsonObj = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull()
+
+            if (resp.status.isSuccess()) {
+                val targetUrl = extractTurboUrlFromResolveJson(jsonObj)
+                if (!targetUrl.isNullOrBlank()) {
+                    return targetUrl to null
+                }
+                val apiError = (jsonObj?.get("error") as? JsonPrimitive)?.contentOrNull
+                lastError = if (!apiError.isNullOrBlank()) {
+                    "UPNShare resolve rechazó '$hash': $apiError"
+                } else {
+                    "UPNShare resolve devolvió respuesta sin URL válida"
+                }
+                return null to lastError
+            }
+
+            val apiError = (jsonObj?.get("error") as? JsonPrimitive)?.contentOrNull
+            lastError = if (!apiError.isNullOrBlank()) {
+                "UPNShare resolve devolvió HTTP ${resp.status.value} ($apiError)"
+            } else {
+                "UPNShare resolve devolvió HTTP ${resp.status.value}"
+            }
+
+            if (resp.status.value !in 500..599 && resp.status.value != 429) {
+                return null to lastError
             }
         }
+        return null to lastError
+    }
 
-        // 2. Respaldo legado /api/v1/video por si uns.bio reactiva la API anterior
-        val apiUrl = "$UNS_BIO_BASE/api/v1/video?id=$hash&w=1920&h=1080&r="
-        val response = httpClient.get(apiUrl) {
-            header("Referer", "$UNS_BIO_BASE/")
-            header("Origin", UNS_BIO_BASE)
-            header("User-Agent", DEFAULT_USER_AGENT)
-            header("Accept", "*/*")
+    private fun extractTurboUrlFromResolveJson(jsonObj: JsonObject?): String? {
+        if (jsonObj == null) return null
+        val directUrl = (jsonObj["url"] as? JsonPrimitive)?.contentOrNull
+            ?.takeIf { it.startsWith("http", ignoreCase = true) }
+            ?: (jsonObj["link2"] as? JsonPrimitive)?.contentOrNull
+                ?.takeIf { it.startsWith("http", ignoreCase = true) }
+        if (!directUrl.isNullOrBlank()) return directUrl
+
+        val file2 = (jsonObj["file2"] as? JsonPrimitive)
+            ?.takeIf { it.isString }
+            ?.contentOrNull
+            ?.takeIf { it.matches(Regex("[a-zA-Z0-9_-]+")) }
+        if (file2 != null) {
+            return "https://turboembed.com/$file2"
         }
+        return null
+    }
 
-        if (!response.status.isSuccess()) {
-            throw IllegalStateException("UPNShare API devolvió código: ${response.status}")
-        }
-
-        val hexPayload = response.bodyAsText().trim()
+    private fun parseLegacyUpnResponse(
+        rawBody: String,
+        upnOrigin: String,
+        source: AnimeAV1Source,
+        resolvedServerName: String,
+    ): WebStreamSource {
+        val hexPayload = rawBody.trim()
         val decryptedJson = AnimeAV1Cipher.decryptHex(hexPayload)
         val tokenParams = extractPkToken(decryptedJson)
 
@@ -522,7 +645,7 @@ class AnimeAV1Client(
             cf?.let { add("cf" to it) }
             sourceUrl?.let { add("source" to it) }
             hlsTiktok?.let {
-                add("hlsVideoTiktok" to if (it.startsWith("/")) "$UNS_BIO_BASE$it" else it)
+                add("hlsVideoTiktok" to if (it.startsWith("/")) "$upnOrigin$it" else it)
             }
         }
         if (candidates.isEmpty()) {
@@ -537,8 +660,8 @@ class AnimeAV1Client(
             serverName = resolvedServerName,
             streamUrl = streamUrl,
             headers = mapOf(
-                "Referer" to "$UNS_BIO_BASE/",
-                "Origin" to UNS_BIO_BASE,
+                "Referer" to "$upnOrigin/",
+                "Origin" to upnOrigin,
                 "User-Agent" to DEFAULT_USER_AGENT,
                 "Accept" to "*/*",
             ),
@@ -563,7 +686,7 @@ class AnimeAV1Client(
 
         val dayHex = (System.currentTimeMillis() / 86_400_000L).toString(16)
         val keyHex = (TURBO_KEY_CODEPOINTS + dayHex).take(32).padEnd(32, '0')
-        val hostHex = host.toByteArray(StandardCharsets.UTF_8).joinToString("") { "%02x".format(it) }
+        val hostHex = host.toByteArray(StandardCharsets.UTF_8).joinToString("") { "%02x".format(Locale.US, it) }
         val ivHex = (TURBO_IV_SALT + hostHex).take(32).padEnd(32, '0')
 
         val keySpec = SecretKeySpec(hexToBytes(keyHex), "AES")
@@ -573,11 +696,22 @@ class AnimeAV1Client(
         encCipher.init(Cipher.ENCRYPT_MODE, keySpec, ivSpec)
         val encryptedIdHex = bytesToHex(encCipher.doFinal(videoId.toByteArray(StandardCharsets.UTF_8)))
 
-        val trackingResponse = httpClient.get("$scheme://$host/api/stream/tracking?c=$encryptedIdHex") {
+        var trackingResponse = httpClient.get("$scheme://$host/api/stream/tracking?c=$encryptedIdHex") {
             header("User-Agent", DEFAULT_USER_AGENT)
             header("Referer", targetUrl)
             header("Origin", "$scheme://$host")
             header("Accept", "application/json, text/plain, */*")
+        }
+        if (trackingResponse.headers["X-Tracking"].isNullOrBlank() &&
+            (trackingResponse.status.value in 500..599 || trackingResponse.status.value == 429)
+        ) {
+            delay(250L)
+            trackingResponse = httpClient.get("$scheme://$host/api/stream/tracking?c=$encryptedIdHex") {
+                header("User-Agent", DEFAULT_USER_AGENT)
+                header("Referer", targetUrl)
+                header("Origin", "$scheme://$host")
+                header("Accept", "application/json, text/plain, */*")
+            }
         }
 
         val xTrackingHex = trackingResponse.headers["X-Tracking"]?.trim()
@@ -588,14 +722,16 @@ class AnimeAV1Client(
         decCipher.init(Cipher.DECRYPT_MODE, keySpec, ivSpec)
         val decryptedJson = String(decCipher.doFinal(hexToBytes(xTrackingHex)), StandardCharsets.UTF_8)
 
-        val streamObj = Json.parseToJsonElement(decryptedJson).jsonObject["stream"]?.jsonObject
+        val streamObj = Json.parseToJsonElement(decryptedJson).jsonObject["stream"] as? JsonObject
             ?: throw IllegalStateException("TurboEmbed sin objeto 'stream'")
 
         // OJO: No usar 'tiktok' porque sus segmentos (.image) anteponen cabeceras PNG falsas (\x89PNG)
         // que ExoPlayer no puede demuxear; 'hls' y 'direct' sirven fMP4/TS puros.
         val urlCandidates = listOfNotNull(
-            streamObj["hls"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http", ignoreCase = true) },
-            streamObj["direct"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http", ignoreCase = true) },
+            (streamObj["hls"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.startsWith("http", ignoreCase = true) },
+            (streamObj["direct"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.startsWith("http", ignoreCase = true) },
+            (streamObj["source"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.startsWith("http", ignoreCase = true) },
+            (streamObj["file"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.startsWith("http", ignoreCase = true) },
         ).distinct()
 
         if (urlCandidates.isEmpty()) {
@@ -623,7 +759,7 @@ class AnimeAV1Client(
             streamUrl = chosenUrl,
             headers = headers,
             quality = "1080p",
-            isHls = true,
+            isHls = !chosenUrl.contains(".mp4", ignoreCase = true),
             isDub = source.isDub,
         )
     }
@@ -640,7 +776,7 @@ class AnimeAV1Client(
     }
 
     private fun bytesToHex(bytes: ByteArray): String =
-        bytes.joinToString("") { "%02x".format(it) }
+        bytes.joinToString("") { "%02x".format(Locale.US, it) }
 
     private suspend fun extractVoeStream(source: AnimeAV1Source): WebStreamSource {
         var currentUrl = source.embedUrl
@@ -865,14 +1001,15 @@ class AnimeAV1Client(
     ): ProbeResult = withContext(Dispatchers.IO) {
         val result = withTimeoutOrNull(timeoutMillis) {
             try {
-                val response = httpClient.get(url) {
+                httpClient.prepareGet(url) {
                     headers.forEach { (k, v) -> header(k, v) }
                     if (headers.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
                         header("User-Agent", DEFAULT_USER_AGENT)
                     }
                     header("Range", "bytes=0-10")
+                }.execute { response ->
+                    if (response.status.value in 200..399) ProbeResult.ALIVE else ProbeResult.DEAD
                 }
-                if (response.status.value in 200..399) ProbeResult.ALIVE else ProbeResult.DEAD
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
